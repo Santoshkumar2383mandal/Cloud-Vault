@@ -1,0 +1,215 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id        String    @id @default(cuid())
+  email     String    @unique
+  password  String
+  fullName  String
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  lastLogin DateTime?
+  role      Role      @default(USER)
+
+  resetTokens   PasswordResetToken[]
+  ownedNodes    Node[]            @relation("NodeOwner")
+  trashedNodes  Node[]            @relation("NodeTrashedBy")
+  sharesReceived Share[]          @relation("ShareRecipient")
+  sharesCreated  Share[]          @relation("ShareCreator")
+  publicLinks    PublicShareLink[] @relation("PublicShareCreator")
+  starredItems   StarredItem[]
+  recentActivity RecentActivity[]
+  uploadedVersions FileVersion[]  @relation("VersionUploader")
+
+  @@index([email])
+  @@map("users")
+}
+
+enum Role {
+  USER
+  ADMIN
+}
+
+model PasswordResetToken {
+  id        String   @id @default(cuid())
+  userId    String
+  token     String   @unique
+  expiresAt DateTime
+  used      Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([token])
+  @@map("passwords")
+}
+
+model Node {
+  id                     String    @id @default(cuid())
+  name                   String
+  type                   NodeType
+  parentId               String?
+  ownerId                String
+  mimeType               String?
+  size                   Int?
+  extension              String?
+  cloudinaryPublicId     String?
+  cloudinaryResourceType String?
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
+
+  trashedAt        DateTime?
+  trashedByUserId  String?
+  originalParentId String?
+  purgeAt          DateTime?
+  deletedAt        DateTime?
+
+  parent         Node?             @relation("NodeHierarchy", fields: [parentId], references: [id], onDelete: Cascade)
+  children       Node[]            @relation("NodeHierarchy")
+  owner          User              @relation("NodeOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  trashedByUser  User?             @relation("NodeTrashedBy", fields: [trashedByUserId], references: [id], onDelete: SetNull)
+  shares         Share[]
+  publicLinks    PublicShareLink[]
+  starredBy      StarredItem[]
+  recentActivity RecentActivity[]
+  versions       FileVersion[]
+
+  @@unique([parentId, name])
+  @@index([parentId])
+  @@index([ownerId])
+  @@index([trashedAt])
+  @@index([trashedByUserId])
+  @@index([purgeAt])
+  @@index([type])
+  @@index([createdAt])
+  @@map("nodes")
+}
+
+enum NodeType {
+  FILE
+  FOLDER
+}
+
+model Share {
+  id               String          @id @default(cuid())
+  nodeId           String
+  sharedByUserId   String
+  sharedWithUserId String
+  permission       SharePermission
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @updatedAt
+
+  node           Node @relation(fields: [nodeId], references: [id], onDelete: Cascade)
+  sharedByUser   User @relation("ShareCreator", fields: [sharedByUserId], references: [id], onDelete: Cascade)
+  sharedWithUser User @relation("ShareRecipient", fields: [sharedWithUserId], references: [id], onDelete: Cascade)
+
+  @@unique([nodeId, sharedWithUserId])
+  @@index([nodeId])
+  @@index([sharedByUserId])
+  @@index([sharedWithUserId])
+  @@map("shares")
+}
+
+enum SharePermission {
+  VIEW
+  EDIT
+}
+
+model PublicShareLink {
+  id              String    @id @default(cuid())
+  nodeId          String
+  token           String    @unique
+  createdByUserId String
+  isActive        Boolean   @default(true)
+  expiresAt       DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  node          Node @relation(fields: [nodeId], references: [id], onDelete: Cascade)
+  createdByUser User @relation("PublicShareCreator", fields: [createdByUserId], references: [id], onDelete: Cascade)
+
+  @@index([nodeId])
+  @@index([token])
+  @@index([createdByUserId])
+  @@index([isActive])
+  @@map("public_shares")
+}
+
+// StarredItem is a per-user per-node star. It is separate from Node so that one user
+// starring a file does not affect any other user's view of that file.
+model StarredItem {
+  id        String   @id @default(cuid())
+  userId    String
+  nodeId    String
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  node Node @relation(fields: [nodeId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, nodeId])
+  @@index([userId])
+  @@index([nodeId])
+  @@map("starred_items")
+}
+
+enum ActivityType {
+  OPENED
+  UPLOADED
+  MODIFIED
+}
+
+// RecentActivity is a per-user per-file record that tracks the most recent interaction
+// type (OPENED, UPLOADED, MODIFIED) on a file. It is a separate table from Node so that
+// different users can have independent recent file histories.
+// Only FILE-type nodes are recorded here, never folders.
+model RecentActivity {
+  id             String       @id @default(cuid())
+  userId         String
+  nodeId         String
+  activityType   ActivityType
+  lastAccessedAt DateTime
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  node Node @relation(fields: [nodeId], references: [id], onDelete: Cascade)
+
+  // One record per user per file. On subsequent activities, we upsert the same record.
+  @@unique([userId, nodeId])
+  @@index([userId])
+  @@index([userId, lastAccessedAt])
+  @@index([nodeId])
+  @@map("recent_activity")
+}
+
+// FileVersion tracks every upload revision for a FILE node.
+// Node remains the stable file identity; these rows are append-only history.
+// The latest version's metadata is cached on Node fields for backward-compat.
+model FileVersion {
+  id                     String   @id @default(cuid())
+  nodeId                 String
+  versionNumber          Int
+  uploadedByUserId       String
+  cloudinaryPublicId     String
+  cloudinaryResourceType String
+  mimeType               String
+  size                   Int
+  extension              String?
+  createdAt              DateTime @default(now())
+
+  node           Node @relation(fields: [nodeId], references: [id], onDelete: Cascade)
+  uploadedByUser User @relation("VersionUploader", fields: [uploadedByUserId], references: [id], onDelete: Cascade)
+
+  @@unique([nodeId, versionNumber])
+  @@index([nodeId])
+  @@index([uploadedByUserId])
+  @@index([createdAt])
+  @@map("file_versions")
+}
